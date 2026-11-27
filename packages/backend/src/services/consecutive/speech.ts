@@ -281,6 +281,8 @@ export class RealtimeSpeech implements SpeechLike {
       this.finish(event.response ?? {});
     } else if (kind === 'error') {
       const error = event.error ?? {};
+      // Our cancel lost the race with the response's own end (seen on the live API, 2026-11-27): nothing to undo.
+      if (error.code === 'response_cancel_not_active') return;
       log.warn({ code: error.code ?? error.type }, 'consecutive speech: error event');
       this.phrases.get(error.event_id)?.push(new Error(`speech error: ${error.code}`));
     }

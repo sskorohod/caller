@@ -223,6 +223,11 @@ test('a failed response and an error event end the phrase with an exception', as
   await until(() => ws.requests().length === 2);
   ws.feed({ type: 'error', error: { code: 'rate_limit_exceeded', event_id: ws.requests()[1].event_id } });
   await assert.rejects(task, /rate_limit_exceeded/);
+
+  // a cancel that lost the race with the response's own end is not a failure, and not worth a warning
+  const before = lines.length;
+  ws.feed({ type: 'error', error: { code: 'response_cancel_not_active', event_id: 'event_1' } });
+  assert.equal(lines.length, before);
   await speech.aclose();
 });
 
