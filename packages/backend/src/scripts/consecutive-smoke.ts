@@ -25,9 +25,9 @@
 import { accessSync, constants, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import OpenAI from 'openai';
 import { Downsampler3, FRAME_MS, FRAME_SAMPLES, LINE_RATE, mulawToPcm, pcmToMulaw } from '../services/consecutive/audio.js';
 import { loadConsecutiveSettings } from '../services/consecutive/settings.js';
+import { RealtimeSpeech } from '../services/consecutive/speech.js';
 import { TRANSCRIBE_FORMAT, type TranscribeFormat } from '../services/consecutive/transcribe.js';
 import { ConsecutiveTranslator } from '../services/consecutive/translator.js';
 
@@ -190,19 +190,26 @@ function trim(pcm24: Buffer): Buffer {
   return pcm24.subarray(Math.max(first - 2400, 0) * 2, Math.min(last + 2400, n) * 2);
 }
 
-async function synth(client: OpenAI, text: string, voice: string): Promise<Buffer> {
-  const response = await client.audio.speech.create({ model: 'gpt-4o-mini-tts', voice, input: text, response_format: 'pcm' });
-  return new Downsampler3().push(trim(Buffer.from(await response.arrayBuffer())));
+async function synth(speech: RealtimeSpeech, text: string): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  for await (const chunk of speech.stream(text, { signal: AbortSignal.timeout(30_000) })) parts.push(chunk);
+  return new Downsampler3().push(trim(Buffer.concat(parts)));
 }
 
-/** The scene voiced before the call: a clip per step, per sentence for a speech with pauses. */
-async function clips(client: OpenAI): Promise<Buffer[][]> {
+/** The scene voiced before the call, by the same speech the interpreter uses: a clip per step, per sentence for a speech with pauses. */
+async function clips(apiKey: string): Promise<Buffer[][]> {
+  const speakers = Object.fromEntries(
+    Object.entries(VOICES).map(([who, voice]) => [who, new RealtimeSpeech({ apiKey, voice })]));
   const out: Buffer[][] = [];
-  for (const step of SCENE) {
-    const parts = step.pauses ? step.text.split('. ').filter(s => s.trim()).map(s => `${s.trim()}.`) : [step.text];
-    const voiced: Buffer[] = [];
-    for (const part of parts) voiced.push(await synth(client, part.replaceAll('..', '.'), VOICES[step.who]));
-    out.push(voiced);
+  try {
+    for (const step of SCENE) {
+      const parts = step.pauses ? step.text.split('. ').filter(s => s.trim()).map(s => `${s.trim()}.`) : [step.text];
+      const voiced: Buffer[] = [];
+      for (const part of parts) voiced.push(await synth(speakers[step.who], part.replaceAll('..', '.')));
+      out.push(voiced);
+    }
+  } finally {
+    for (const speaker of Object.values(speakers)) await speaker.aclose();
   }
   return out;
 }
@@ -250,7 +257,7 @@ async function main(): Promise<void> {
   mkdirSync(args.out, { recursive: true });
   accessSync(args.out, constants.W_OK);   // fail now, not after the whole scene
   const apiKey = await openaiKey();
-  const audio = await clips(new OpenAI({ apiKey }));
+  const audio = await clips(apiKey);
 
   const mixer = new Mixer(args.echoDb === null ? 0 : 10 ** (args.echoDb / 20));
   // Twilio instead of LiveKit: the translator writes µ-law to a fake stream socket. Twilio

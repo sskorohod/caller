@@ -98,7 +98,7 @@ function build(over: Partial<ConsecutiveParts> = {}, opts: Partial<ConsecutiveTr
     socket: { readyState: 1, send() {} }, streamSid: 'MZ1', ...opts,
     parts: {
       apiKey: 'k', persist: false, vadModel: null, clock: () => time.now, settings: DEFAULT_CONSECUTIVE_SETTINGS,
-      client: { chat: { completions: { create: async () => ({}) } }, audio: { speech: { create: async () => ({}) } } },
+      client: { chat: { completions: { create: async () => ({}) } } },
       transcriberFactory: onDelta => { deltas = onDelta; return transcriber; },
       judge: { usage: { in: 0, out: 0 }, semanticEnd: async () => [true, 0.95], intent: async () => ['later', 0.9] },
       engineFactory: cb => { engine = new FakeEngine(cb); setup?.(engine); return engine; }, out, ...over,
@@ -281,7 +281,7 @@ test('a swap carries the metered spend over, and the successor bills it once', a
   const carried = h.translator.detach();
   assert.ok(carried.costs, 'the metered spend goes with the handover');
   assert.equal(carried.costs!.stt, 0.017);
-  assert.equal(carried.costs!.llm, 0.0021);           // the translation units plus the judge
+  assert.equal(carried.costs!.llm, 0.002025);         // the translation units plus the judge (GPT-6 Luna: $0.10 per 1M in)
   assert.equal(carried.costs!.tts, 0.001);
   assert.ok(carried.costs!.legStartedAt > 0);
 
@@ -403,7 +403,7 @@ test('a stop while the call is coming up leaves nothing running', async () => {
     let synthesized = 0;
     let warmed = 0;
     const client = {
-      chat: { completions: { create: async () => ({}) } }, audio: { speech: { create: async () => ({}) } },
+      chat: { completions: { create: async () => ({}) } },
       models: { retrieve: async () => { warmed++; } },
     };
     const h = build(
@@ -789,8 +789,8 @@ test('closing writes usage and latency even if parts fail', async () => {
   const usage: Record<string, any> = settled;
   assert.equal(usage.engine, 'consecutive');
   assert.equal(usage.utterances, 1);
-  assert.deepEqual(usage.costs, { transcribe: 0.017, text: 0.002, judge: 0.0001, tts: 0.001 });
-  assert.equal(usage.cost_usd, 0.0201);
+  assert.deepEqual(usage.costs, { transcribe: 0.017, text: 0.002, judge: 0.000025, tts: 0.001 });
+  assert.equal(usage.cost_usd, 0.020025);
   assert.equal(usage.counts.release_punctuation, 1);
   assert.equal(usage.latency_ms.n, 1);
 });
@@ -834,18 +834,30 @@ test('what was said right before hanging up stays in the log', async () => {
 
 test('connections to OpenAI are warmed up when the call starts', async () => {
   // Measured 25.09: the call's first request waited 0.9–1.5 s for the first sound against 0.5 s on a warm
-  // connection. The connections for the judge, the translation and two syntheses open while the greeting plays.
+  // connection. The connections for the judge and the translation open while the greeting plays, and so does
+  // the socket of the speech: a new one is 0.8 s of silence before the first phrase (04.11, aidispatch).
   const asked: string[] = [];
   const client = {
-    chat: { completions: { create: async () => ({}) } }, audio: { speech: { create: async () => ({}) } },
+    chat: { completions: { create: async () => ({}) } },
     models: { retrieve: async (model: string) => { asked.push(model); } },
   };
-  await make({ client, judge: pyJudge() });
-  await until(() => asked.length === WARM_CONNECTIONS);
+  let warmed = 0;
+  let closed = 0;
+  const speech = {
+    async *stream(): AsyncGenerator<Buffer> {},
+    async warmUp() { warmed += 1; },
+    async aclose() { closed += 1; },
+  };
+  // the real engine: a fake one has no speech for the call to warm up
+  const h = await make({ client, judge: pyJudge(), engineFactory: undefined, speech });
+  await until(() => asked.length === WARM_CONNECTIONS && warmed === 1);
   await settle();
   assert.equal(asked.length, WARM_CONNECTIONS);
-  assert.ok(WARM_CONNECTIONS >= 4);
+  assert.equal(WARM_CONNECTIONS, 2);
   assert.ok(asked.every(model => model === TTS_MODEL));
+  assert.equal(warmed, 1);
+  await h.translator.finalize();
+  assert.equal(closed, 1);                                     // the engine closes the speech it was given
 });
 
 test('idle connections outlive the pauses between utterances', () => {

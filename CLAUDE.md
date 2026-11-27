@@ -196,8 +196,10 @@ Voice modes run the **consecutive interpreter** ported from aidispatch
 
 - Silero VAD (onnxruntime-web) → `gpt-live-transcribe` (both languages, delay=low) → turn-taking
   core `floor.ts` → text translation GPT-6 Luna, streamed sentence by sentence while the person
-  still talks → `gpt-4o-mini-tts` → playback one utterance at a time → Twilio (400 ms lead, `clear`).
-- A translation plays when the thought is finished: pause ≥ 700 ms and the judge (`gpt-4.1-mini`)
+  still talks → speech `gpt-realtime-2.1-mini` (`consecutive/speech.ts`: one Realtime socket per voice per
+  call, every phrase an out-of-band response under a read-only rule) → playback one utterance at a time →
+  Twilio (400 ms lead, `clear`).
+- A translation plays when the thought is finished: pause ≥ 700 ms and the judge (GPT-6 Luna, reasoning off)
   says "complete"; a short phrase by its final punctuation; otherwise the 2.2 s hard limit.
   Thresholds: admin → Settings → Translator (`platform_settings.translator_consecutive`).
 - Who spoke is decided by the alphabet of the transcribed text, so the engine needs a cross-script

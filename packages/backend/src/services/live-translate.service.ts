@@ -39,7 +39,7 @@ interface SuggestionsPayload {
 const MODEL_MAP: Record<string, string> = {
   anthropic: 'claude-sonnet-4-5-20250514',
   xai: 'grok-3-mini-fast',
-  openai: process.env.OPENAI_OAUTH_PROXY_URL ? 'gpt-5.4-mini' : 'gpt-4o-mini',
+  openai: process.env.OPENAI_OAUTH_PROXY_URL ? 'gpt-5.4-mini' : 'gpt-6-luna',   // gpt-4o-mini is shut down on 2027-01-14
 };
 
 export class LiveTranslator {
@@ -253,7 +253,7 @@ export class LiveTranslator {
   private async translateAndEmitSpeculative(original: string): Promise<void> {
     if (!this.llm) return;
 
-    const model = MODEL_MAP[this.llmProviderName] ?? 'gpt-4o-mini';
+    const model = MODEL_MAP[this.llmProviderName] ?? 'gpt-6-luna';
     const channel = `call:${this.callId}:translate`;
 
     const translated = await this.runLLMFast(
@@ -306,7 +306,7 @@ export class LiveTranslator {
   private async translateAndEmit(original: string): Promise<void> {
     if (!this.llm) return;
 
-    const model = MODEL_MAP[this.llmProviderName] ?? 'gpt-4o-mini';
+    const model = MODEL_MAP[this.llmProviderName] ?? 'gpt-6-luna';
     const channel = `call:${this.callId}:translate`;
     const start = Date.now();
 

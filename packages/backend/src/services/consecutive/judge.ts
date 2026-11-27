@@ -8,10 +8,11 @@
  * that can wait until the translation ends. The live transcript arrives without a trailing
  * period and with recognition errors, so a model judges it by meaning.
  *
- * Model and call shape are from a live-API measurement on 2026-09-24 (warm client, JSON
- * schema): gpt-4.1-mini answered in 0.63-0.96s and got 8/8 right; GPT-6 Luna was 0.73-1.38s;
- * gpt-4.1-nano was fast but wrong. The Responses API was ~0.4s slower on the same prompts,
- * hence Chat Completions.
+ * The model is GPT-6 Luna: gpt-4.1-mini, picked by the measurement of 2026-09-24, is shut down by
+ * OpenAI on 2027-01-14. Measured on the live API on 2026-11-03 in aidispatch (warm client, JSON
+ * schema, 23 phrases twice): Luna — median 0.82s, worst 1.86s; gpt-4.1-mini — 0.62 and 1.55s; both
+ * got all 46 right. Reasoning is switched off: with it the verdict would come after the pause it
+ * is asked about. The Responses API was ~0.4s slower on the same prompts, hence Chat Completions.
  *
  * The judge only advises. Any failure — timeout, exception, garbage JSON, an unknown label —
  * returns null: the core decides on its own, from pause and timers, and the call never waits on
@@ -23,8 +24,8 @@ import { calculateLLMCost } from '../../config/pricing.js';
 
 const log = pino({ name: 'consecutive' });
 
-export const JUDGE_MODEL = 'gpt-4.1-mini';
-// Margin over the worst measured 0.96s; a later answer is useless — the core decides without it.
+export const JUDGE_MODEL = 'gpt-6-luna';
+// Margin over the worst measured 1.86s; a later answer is useless — the core decides without it.
 export const TIMEOUT_MS = 2500;
 export const INTENTS = ['interrupt', 'ack', 'later'] as const;
 export type IntentLabel = (typeof INTENTS)[number];
@@ -158,7 +159,8 @@ export class Judge {
             ],
             response_format: { type: 'json_schema', json_schema: { name, schema, strict: true } },
             // the answer is a two-field JSON, a dozen tokens; a truncated one would not parse and becomes null
-            max_tokens: 40,
+            max_completion_tokens: 40,
+            reasoning_effort: 'none',
             temperature: 0,
           },
           { signal: AbortSignal.timeout(TIMEOUT_MS), maxRetries: 0 }, // a late verdict is useless; no SDK retries

@@ -103,10 +103,15 @@ export class OpenAILLM {
       let tokensIn = 0;
       let tokensOut = 0;
 
+      // GPT-6 takes max_completion_tokens where older models take max_tokens, and its 6.1 models accept only
+      // the default temperature (live API, 2026-11-27: both are a 400 otherwise). Low reasoning, as aidispatch
+      // asks of the same model for its call summaries; its tokens count against the same cap.
+      const sampling = model.startsWith('gpt-6')
+        ? { max_completion_tokens: 1024, reasoning_effort: 'low' as const }
+        : { temperature, max_tokens: 1024 };
       const stream = await this.client.chat.completions.create({
         model,
-        temperature,
-        max_tokens: 1024,
+        ...sampling,
         stream: true,
         stream_options: { include_usage: true },
         messages: messages.map(m => ({ role: m.role, content: m.content })),

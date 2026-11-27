@@ -9,8 +9,9 @@ import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { TONE_INSTRUCTIONS } from '../../config/languages.js';
 import {
-  CascadeEngine, log, PhraseChunker, resolveVoice, timing, TTS_CHUNK, TTS_INSTRUCTIONS, type EngineOptions,
+  CascadeEngine, log, PhraseChunker, resolveVoice, timing, TTS_CHUNK, TTS_VOICES, type EngineOptions,
 } from './engine.js';
+import type { SpeechLike } from './speech.js';
 
 log.level = 'silent';   // tests read the log through captureLog(), not from stdout
 
@@ -202,10 +203,25 @@ class Recorder {
   }
 }
 
+/**
+ * The engine's speech, fed by a fake client's phrases: the sound, the cancellation and the failures the tests
+ * set up on `audio.speech` reach the engine the way speech.ts would bring them — a phrase in, chunks out, the
+ * signal ending it. speech.test.ts covers the real thing.
+ */
+function speechOf(client: { audio: { speech: { create(body: any, options?: any): Promise<any> } } }): SpeechLike {
+  return {
+    async *stream(text: string, opts: { voice?: string; signal?: AbortSignal } = {}) {
+      const response = await client.audio.speech.create({ input: text, voice: opts.voice }, { signal: opts.signal });
+      for await (const chunk of response.body as AsyncIterable<Uint8Array>) yield Buffer.from(chunk);
+    },
+    async aclose() {},
+  };
+}
+
 function make(client = new FakeOpenAI(), kw: Partial<EngineOptions> = {}) {
   const rec = new Recorder();
   const engine = new CascadeEngine({
-    client, langA: 'en', langB: 'ru',
+    client, speech: speechOf(client), langA: 'en', langB: 'ru',
     onAudio: rec.onAudio, onText: rec.onText, onDone: rec.onDone, onSkipped: rec.onSkipped, ...kw,
   });
   made.push(engine);
@@ -695,7 +711,7 @@ test('a failing callback does not stop the engine', async (t) => {
   const client = new FakeOpenAI({ 'Раз.': LONG });
   const done: number[] = [];
   const boom = () => { throw new ValueError('core failed'); };
-  const engine = new CascadeEngine({ client, langA: 'en', langB: 'ru', onAudio: boom, onText: boom, onDone: u => done.push(u) });
+  const engine = new CascadeEngine({ client, speech: speechOf(client), langA: 'en', langB: 'ru', onAudio: boom, onText: boom, onDone: u => done.push(u) });
   made.push(engine);
   engine.opened(1, 'ru', false);
   engine.released(1, 'Раз.');
@@ -764,9 +780,10 @@ test('requests have exactly the shape the live API accepted', async () => {
     'NEW part', 'speech-to-text']) {
     assert.ok(system.includes(must), must);
   }
-  assert.deepEqual(client.ttsCalls, [{ model: 'gpt-4o-mini-tts', voice: 'cedar', input: 'One.',
-    instructions: TTS_INSTRUCTIONS, response_format: 'pcm' }]);
-  // Python asked httpx for even chunks (iter_bytes(4800)); here the engine re-cuts the body itself:
+  // the phrase and the voice it was made with are all speech is asked for: the model, the manner and the
+  // read-only rule are speech.ts's (speech.test.ts)
+  assert.deepEqual(client.ttsCalls, [{ voice: 'cedar', input: 'One.' }]);
+  // Python asked httpx for even chunks (iter_bytes(4800)); here the engine re-cuts the sound itself:
   // whole PCM16 samples, never more than TTS_CHUNK at a time. Every call can be cut off by its signal.
   const sound = rec.events.filter(e => e[0] === 'audio').map(e => e[2] as Buffer);
   assert.ok(sound.length > 0 && sound.every(b => b.length > 0 && b.length % 2 === 0 && b.length <= TTS_CHUNK));
@@ -790,13 +807,15 @@ test('every SDK call goes without the SDK retries, so the time budget holds', as
     } } },
   };
   const rec = new Recorder();
-  const engine = new CascadeEngine({ client, langA: 'en', langB: 'ru', onAudio: rec.onAudio, onText: rec.onText, onDone: rec.onDone });
+  const engine = new CascadeEngine({ client, speech: speechOf(client), langA: 'en', langB: 'ru', onAudio: rec.onAudio, onText: rec.onText, onDone: rec.onDone });
   made.push(engine);
   engine.opened(1, 'ru', false);
   engine.released(1, 'Раз.');
   await until(() => rec.doneCount(1) === 1);
   await engine.synthesize('Hello.');                          // the greeting
-  assert.deepEqual(calls.map(([kind, options]) => [kind, options?.maxRetries]), [['chat', 0], ['speech', 0], ['speech', 0]]);
+  // speech is not an SDK call any more (speech.ts, one socket): it has no retries to switch off, only the signal
+  assert.deepEqual(calls.map(([kind, options]) => [kind, options?.maxRetries]),
+    [['chat', 0], ['speech', undefined], ['speech', undefined]]);
   assert.ok(calls.every(([, options]) => options?.signal instanceof AbortSignal));
 });
 
@@ -835,7 +854,7 @@ test('an unknown voice falls back to marin and sol is asked by name', async () =
   assert.equal(client.chatCalls[0].model, 'gpt-6-sol');
 });
 
-test('costs count tokens at model prices and speech by characters', async () => {
+test('costs count tokens at model prices and speech by the minute', async () => {
   const minute = [Buffer.alloc(48000 * 30), Buffer.alloc(48000 * 30)];   // 60 s of PCM16 at 24 kHz
   const word = 'O'.repeat(999) + '.';                                     // one phrase of 1000 characters
   const client = new FakeOpenAI({ 'Раз.': word }, { usage: [1000, 200, 500], audio: { [word]: minute } });
@@ -848,10 +867,10 @@ test('costs count tokens at model prices and speech by characters', async () => 
     drafts: 0, draftsUsed: 0, draftsDropped: 0, retried: 0, lost: 0, cancelled: 0,
   });
   // caller's price table: GPT-6 Luna $0.10 in / $0.50 out per 1M tokens (no discount for cached ones there),
-  // speech $0.015 per 1K characters
+  // speech through gpt-realtime-2.1-mini $0.028 per minute of sound, however many characters it took
   const costs = engine.costs();
   near(costs.text, 0.00035);
-  near(costs.tts, 0.015);
+  near(costs.tts, 0.028);
 });
 
 test('costs use sol prices and survive a stream without usage', async () => {
@@ -868,7 +887,7 @@ test('costs use sol prices and survive a stream without usage', async () => {
   await until(() => rec.doneCount(1) === 1);
   const costs = engine.costs();
   assert.equal(costs.text, 0);
-  near(costs.tts, 0.00006);                                   // "One.": 4 characters at $0.015 per 1K
+  near(costs.tts, 0.028 / 60);                                // "One.": 1 s of sound at $0.028 per minute
   assert.equal(engine.usage.in, 0);
   assert.equal(engine.usage.out, 0);
   assert.equal(engine.usage.units, 1);
@@ -1114,7 +1133,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 test('tone and personal context reach the translation prompt; Original adds nothing', async () => {
   for (const [tone, withTone] of [['business', true], ['neutral', false]] as const) {
     const { client, calls } = fakeClient('Hello.');
-    const engine = new CascadeEngine({ client, langA: 'ru', langB: 'en', tone, personalContext: 'Name: Slava', onAudio() {}, onText() {}, onDone() {} });
+    const engine = new CascadeEngine({ client, speech: speechOf(client), langA: 'ru', langB: 'en', tone, personalContext: 'Name: Slava', onAudio() {}, onText() {}, onDone() {} });
     engine.opened(1, 'ru', false);
     engine.released(1, 'Привет.');
     await settle();
@@ -1130,7 +1149,7 @@ test('a silent-language reply is translated as text and never synthesised', asyn
   const { client, speech } = fakeClient('Всё хорошо.');
   const texts: string[] = [];
   const done: number[] = [];
-  const engine = new CascadeEngine({ client, langA: 'ru', langB: 'en', silentLangs: ['en'], onAudio() {}, onText: (_u, t) => texts.push(t), onDone: u => done.push(u) });
+  const engine = new CascadeEngine({ client, speech: speechOf(client), langA: 'ru', langB: 'en', silentLangs: ['en'], onAudio() {}, onText: (_u, t) => texts.push(t), onDone: u => done.push(u) });
   engine.opened(1, 'en', false);
   engine.released(1, 'All good.');
   await settle();
@@ -1145,11 +1164,16 @@ test('stored xAI voices map to realtime voices and unknown ones fall back to mar
   assert.equal(resolveVoice('rex'), 'cedar');
   assert.equal(resolveVoice('coral'), 'coral');
   assert.equal(resolveVoice('nope'), 'marin');
+  // the three voices of gpt-4o-mini-tts the Realtime model lacks: a stored one must not become a refused session
+  for (const [old, now] of [['nova', 'coral'], ['onyx', 'cedar'], ['fable', 'ballad']]) {
+    assert.equal(resolveVoice(old), now);
+    assert.ok(!TTS_VOICES.includes(old) && TTS_VOICES.includes(now));
+  }
 });
 
 test('synthesize returns the whole greeting and counts its characters', async () => {
   const { client, speech } = fakeClient('');
-  const engine = new CascadeEngine({ client, langA: 'ru', langB: 'en', voice: 'coral', onAudio() {}, onText() {}, onDone() {} });
+  const engine = new CascadeEngine({ client, speech: speechOf(client), langA: 'ru', langB: 'en', voice: 'coral', onAudio() {}, onText() {}, onDone() {} });
   const pcm = await engine.synthesize('Hi there.');
   assert.equal(pcm.length, 4800);
   assert.equal(speech[0].voice, 'coral');
@@ -1208,4 +1232,26 @@ test('the utterance map stays bounded over a long call, and a dropped id stays d
   engine.released(399, 'Это сбросили.');
   await sleep(20);
   assert.equal(client.chatCalls.length, 0);
+});
+
+test('the greeting is read in the call voice and paid by its sound; closing the engine closes the speech', async () => {
+  const asked: Array<[string, string | undefined]> = [];
+  let closed = 0;
+  const speech: SpeechLike = {
+    async *stream(text, opts = {}) {
+      asked.push([text, opts.voice]);
+      assert.ok(opts.signal instanceof AbortSignal);            // the greeting has a time budget too
+      yield Buffer.alloc(24000);
+      yield Buffer.alloc(24001);                                // a dangling byte is half a sample: dropped
+    },
+    async aclose() { closed += 1; },
+  };
+  const engine = new CascadeEngine({ client: new FakeOpenAI(), speech, langA: 'en', langB: 'ru', voice: 'cedar', onAudio() {}, onText() {}, onDone() {} });
+  const sound = await engine.synthesize('Hello.');
+  assert.equal(sound.length, 48000);
+  assert.deepEqual(asked, [['Hello.', 'cedar']]);
+  near(engine.costs().tts, (48001 / 48000) * 0.028 / 60);
+  await engine.aclose();
+  await engine.aclose();                                        // a second close is a no-op
+  assert.equal(closed, 1);
 });

@@ -350,7 +350,7 @@ const callRoutes: FastifyPluginAsync = async (app) => {
     const baseUrl = provider === 'xai'
       ? 'https://api.x.ai/v1/chat/completions'
       : 'https://api.openai.com/v1/chat/completions';
-    const model = provider === 'xai' ? 'grok-3-mini' : 'gpt-4o-mini';
+    const model = provider === 'xai' ? 'grok-3-mini' : 'gpt-6-luna';   // gpt-4o-mini is shut down on 2027-01-14
 
     const res = await fetch(baseUrl, {
       method: 'POST',
@@ -365,6 +365,7 @@ const callRoutes: FastifyPluginAsync = async (app) => {
           { role: 'user', content: text },
         ],
         temperature: 0.1,
+        ...(provider === 'openai' ? { reasoning_effort: 'none' } : {}),   // GPT-6 reasons unless told not to
       }),
     });
 

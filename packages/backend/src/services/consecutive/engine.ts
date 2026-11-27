@@ -2,9 +2,9 @@
  * V2 — translation as a pipeline: live transcript → text translation → speech, all of it ahead of time.
  * Port of aidispatch agent/consecutive/engine_v2.py (9e4b1eb, release 2.29.0).
  *
- * Measured on the live API (24.09): GPT-6 Luna over streaming Chat Completions gives the first text in ~0.5 s,
- * streaming gpt-4o-mini-tts the first sound in 0.5 s on a warm connection, Russian as fast as English (25.09;
- * the 1.2–1.9 s seen before for Russian were a cold connection). Were we to start translating only when the
+ * Measured on the live API (24.09): GPT-6 Luna over streaming Chat Completions gives the first text in ~0.5 s;
+ * speech (speech.ts) the first sound in 0.42 s on an open connection, Russian as fast as English (04.11, in
+ * aidispatch). Were we to start translating only when the
  * core releases an utterance, these seconds would add up to silence after every utterance. So finished
  * sentences go to translation and speech while the person is still saying the next ones: by the release the
  * sound of its beginning is already with the core, and whether to play it is the core's decision.
@@ -20,25 +20,15 @@
  */
 import pino from 'pino';
 import { getLangName, TONE_INSTRUCTIONS } from '../../config/languages.js';
-import { calculateLLMCost, calculateTTSCost } from '../../config/pricing.js';
+import { calculateLLMCost, calculateSpeechCost } from '../../config/pricing.js';
 import { SENTENCE_END, words } from './policy.js';
+import { TTS_INSTRUCTIONS, TTS_MODEL, TTS_VOICES, type SpeechLike } from './speech.js';
+
+export { TTS_INSTRUCTIONS, TTS_MODEL, TTS_VOICES };
 
 export const log = pino({ name: 'consecutive' });
 
 export const DEFAULT_MODEL = 'gpt-6-luna';
-export const TTS_MODEL = 'gpt-4o-mini-tts';   // the newest OpenAI speech; only it has marin and cedar
-// marin and cedar are the ones the docs recommend as the best; the rest are OpenAI's general list.
-export const TTS_VOICES: readonly string[] = [
-  'marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse',
-];
-// The manner of speech. Speech, unlike the translation model, takes it in words — the one place where we can
-// ask it to sound human at all.
-export const TTS_INSTRUCTIONS =
-  'You are the live interpreter standing between two people on a phone call. Speak the way a person '
-  + "speaks to another person: unhurried, warm, plainly. Carry over the speaker's feeling — if they were "
-  + 'worried, sound worried; if they were joking, sound light; if they were curt, be curt. '
-  + 'Never sound like an announcer, a recording or a menu. Say numbers, prices, addresses and names '
-  + 'slowly and clearly enough to write down.';
 
 /**
  * Timings the tests shorten, as the Python tests monkeypatch the module's constants: an ES module's exports
@@ -97,7 +87,12 @@ const CJK = '\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff';
 const CUT_TOKEN = new RegExp(`[${CJK}]|[^\\s${CJK}]+`, 'g');
 const CJK_CHAR = new RegExp(`[${CJK}]`);
 
-const XAI_VOICE_MAP: Record<string, string> = { ara: 'coral', eve: 'marin', tara: 'shimmer', rex: 'cedar', sal: 'ash', leo: 'verse' };
+// Stored ids the speech model does not have: the xAI voices chosen before, and the three voices of
+// gpt-4o-mini-tts that the Realtime model lacks.
+const XAI_VOICE_MAP: Record<string, string> = {
+  ara: 'coral', eve: 'marin', tara: 'shimmer', rex: 'cedar', sal: 'ash', leo: 'verse',
+  nova: 'coral', onyx: 'cedar', fable: 'ballad',
+};
 
 export function resolveVoice(requested?: string): string {
   const v = (requested || '').toLowerCase();
@@ -108,7 +103,6 @@ export function resolveVoice(requested?: string): string {
 
 export interface OpenAILike {
   chat: { completions: { create(body: any, options?: any): Promise<any> } };
-  audio: { speech: { create(body: any, options?: any): Promise<any> } };
   models?: { retrieve(model: string, options?: any): Promise<any> };
 }
 
@@ -123,6 +117,7 @@ export interface EngineCallbacks {
 
 export interface EngineOptions extends EngineCallbacks {
   client: OpenAILike; langA: string; langB: string; model?: string; voice?: string;
+  speech: SpeechLike;   // speech.ts RealtimeSpeech; the engine closes it
   tone?: string; personalContext?: string; silentLangs?: Iterable<string>;
 }
 
@@ -290,6 +285,7 @@ export class CascadeEngine {
   };
 
   private readonly client: OpenAILike;
+  private readonly speech: SpeechLike;
   private langs: [string, string];
   private readonly model: string;
   private voice: string;
@@ -309,6 +305,7 @@ export class CascadeEngine {
 
   constructor(opts: EngineOptions) {
     this.client = opts.client;
+    this.speech = opts.speech;
     this.langs = [opts.langA, opts.langB];
     this.model = opts.model ?? DEFAULT_MODEL;
     this.voice = resolveVoice(opts.voice);
@@ -323,7 +320,7 @@ export class CascadeEngine {
 
   // --- events from the core ------------------------------------------------------------------------------
 
-  /** No sockets of its own: the text comes from the shared transcriber. */
+  /** The text comes from the shared transcriber; the speech connection is opened by the call's warm-up. */
   async start(): Promise<boolean> {
     return true;
   }
@@ -456,13 +453,11 @@ export class CascadeEngine {
     const timeout = AbortSignal.timeout(timing.TIMEOUT_S * 1000);
     this.usage.ttsChars += text.length;
     try {
-      const response = await this.client.audio.speech.create({
-        model: TTS_MODEL, voice: this.voice, input: text, instructions: TTS_INSTRUCTIONS, response_format: 'pcm',
-      } as any, callOptions(timeout));
       const parts: Buffer[] = [];
-      for await (const chunk of response.body as AsyncIterable<Uint8Array>) parts.push(Buffer.from(chunk));
+      for await (const chunk of this.speech.stream(text, { voice: this.voice, signal: timeout })) parts.push(chunk);
       if (timeout.aborted) throw timeout.reason;
       const pcm = Buffer.concat(parts);
+      this.usage.ttsSeconds += pcm.length / BYTES_PER_S;
       return pcm.subarray(0, pcm.length - (pcm.length % 2));
     } catch (err) {
       log.warn({ err: errorName(err, timeout) }, 'consecutive v2: greeting speech failed');
@@ -473,7 +468,7 @@ export class CascadeEngine {
   costs(): { text: number; tts: number } {
     return {
       text: calculateLLMCost(this.model, this.usage.in, this.usage.out),
-      tts: calculateTTSCost('openai', this.usage.ttsChars),
+      tts: calculateSpeechCost(this.usage.ttsSeconds),
     };
   }
 
@@ -493,6 +488,7 @@ export class CascadeEngine {
       ]);
       clearTimeout(timer);
     }
+    await this.speech.aclose();
   }
 
   // --- what goes to translation --------------------------------------------------------------------------
@@ -798,15 +794,12 @@ export class CascadeEngine {
     const timeout = AbortSignal.timeout(timing.TIMEOUT_S * 1000);
     try {
       if (cancel.aborted) return;
-      this.usage.ttsChars += phrase.text.length;   // we pay for every synthesis started, a cancelled one too
-      const response = await this.client.audio.speech.create({
-        model: TTS_MODEL, voice: phrase.voice, input: phrase.text, instructions: TTS_INSTRUCTIONS, response_format: 'pcm',
-      } as any, callOptions(AbortSignal.any([cancel, timeout])));
-      if (cancel.aborted) return;
+      this.usage.ttsChars += phrase.text.length;
       let odd: Buffer | null = null;   // half a sample waiting for its other half in the next chunk
-      for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+      const sound = this.speech.stream(phrase.text, { voice: phrase.voice, signal: AbortSignal.any([cancel, timeout]) });
+      for await (const chunk of sound) {
         if (cancel.aborted) return;
-        let data: Buffer = odd ? Buffer.concat([odd, chunk]) : Buffer.from(chunk);
+        let data: Buffer = odd ? Buffer.concat([odd, chunk]) : chunk;
         odd = null;
         if (data.length % 2) {
           odd = data.subarray(data.length - 1);

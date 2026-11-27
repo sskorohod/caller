@@ -28,6 +28,7 @@ import { FloorManager, type Command } from './floor.js';
 import { Judge, JUDGE_MODEL, type IntentLabel } from './judge.js';
 import { CascadeEngine, resolveVoice, TTS_MODEL, type EngineCallbacks, type OpenAILike } from './engine.js';
 import { Playback, type PlaybackOut } from './playback.js';
+import { RealtimeSpeech, type SpeechLike } from './speech.js';
 import { TwilioOut, type TwilioSocketLike } from './twilio-out.js';
 import { TranscribeLeg, TRANSCRIBE_FORMAT, type TranscribeFailure, type TranscribeFormat } from './transcribe.js';
 import { loadSilero, VadStream, type VadEvent, type VadModel } from './vad.js';
@@ -65,7 +66,7 @@ const STT_PRICE_KEY = 'openai-live-transcribe';
 // between replies is usually longer: every reply reopened them (+0.1–0.2 s to speech and to
 // translation). OpenAI keeps an idle connection at least 4 minutes (aidispatch, 25.09).
 export const KEEPALIVE_MS = 300_000;
-export const WARM_CONNECTIONS = 4;   // judge, translation and two syntheses at once
+export const WARM_CONNECTIONS = 2;   // judge and translation; speech has a socket of its own
 
 export function httpAgent(): https.Agent {
   return new https.Agent({ keepAlive: true, timeout: KEEPALIVE_MS, maxFreeSockets: 20 });
@@ -122,6 +123,8 @@ export interface ConsecutiveParts {
   transcriberFactory?: (onDelta: (itemId: string, text: string) => void) => TranscriberLike;
   judge?: JudgeLike;
   engineFactory?: (callbacks: EngineCallbacks) => EngineLike;
+  /** Tests and the smoke scene: the speech the real engine reads through. Omitted: RealtimeSpeech on the call's key. */
+  speech?: SpeechLike;
   out?: PlaybackOut;
   /** Monotonic seconds. */
   clock?: () => number;
@@ -224,6 +227,7 @@ export class ConsecutiveTranslator extends EventEmitter {
   private transcriber!: TranscriberLike;
   private judge!: JudgeLike;
   private engineImpl!: EngineLike;
+  private speech: SpeechLike | null = null;   // the real engine's; a fake engine has none
   private vad: VadStream | null = null;
   private fedByVad = false;          // the transcriber hears the line through the frames the detector checked
   /** Rebuilds the transcription leg after one dies; set in start(). */
@@ -334,10 +338,16 @@ export class ConsecutiveTranslator extends EventEmitter {
       onAudio: (u, pcm) => this.onAudio(u, pcm), onText: (u, t) => this.onText(u, t), onDone: u => this.onDone(u),
       onSkipped: (u, source) => this.onSkipped(u, source),
     };
-    this.engineImpl = p.engineFactory ? p.engineFactory(callbacks) : new CascadeEngine({
-      client: this.client, langA: this.myLang, langB: this.targetLang, model: s.model, voice: this.voice,
-      tone: this.tone, personalContext: this.personalContext, ...callbacks,
-    });
+    if (p.engineFactory) {
+      this.engineImpl = p.engineFactory(callbacks);
+    } else {
+      // No socket yet: the warm-up or the first phrase opens it, and the engine closes it.
+      this.speech = p.speech ?? new RealtimeSpeech({ apiKey, voice: this.voice });
+      this.engineImpl = new CascadeEngine({
+        client: this.client, speech: this.speech, langA: this.myLang, langB: this.targetLang, model: s.model,
+        voice: this.voice, tone: this.tone, personalContext: this.personalContext, ...callbacks,
+      });
+    }
     this.engineImpl.setSilentLangs?.(this.silentLangs());   // one place for the real engine and the fakes
     // The detector is a condition of work: without it pauses cannot be counted, and the
     // cascade is a better call than a translation that plays over the speaker. It loads while
@@ -396,8 +406,10 @@ export class ConsecutiveTranslator extends EventEmitter {
   private async warmUp(): Promise<void> {
     if (this.closed) return;
     const retrieve = this.client.models?.retrieve;
-    if (!retrieve) return;
-    await Promise.allSettled(Array.from({ length: WARM_CONNECTIONS }, () => this.client.models!.retrieve(TTS_MODEL)));
+    await Promise.allSettled([
+      ...(retrieve ? Array.from({ length: WARM_CONNECTIONS }, () => this.client.models!.retrieve(TTS_MODEL)) : []),
+      ...(this.speech?.warmUp ? [this.speech.warmUp()] : []),
+    ]);
   }
 
   private async openSession(): Promise<void> {

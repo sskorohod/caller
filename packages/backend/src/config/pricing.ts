@@ -40,6 +40,7 @@ export const PRICING_DEFAULTS = {
     'gpt-4o-mini': { inputPer1M: 0.15, outputPer1M: 0.60 },
     'gpt-6-luna': { inputPer1M: 0.10, outputPer1M: 0.50 },   // consecutive translator, text translation (2026-09)
     'gpt-6-sol': { inputPer1M: 2.00, outputPer1M: 10.00 },
+    'gpt-6.1-terra': { inputPer1M: 1.00, outputPer1M: 5.00 },   // post-call analysis (2026-11)
     // xAI
     'grok-3-mini-fast': { inputPer1M: 0.30, outputPer1M: 0.50 },
     'grok-3-fast': { inputPer1M: 5, outputPer1M: 25 },
@@ -49,6 +50,9 @@ export const PRICING_DEFAULTS = {
     elevenlabs: 0.30,  // ~$0.30 per 1K chars
     openai: 0.015,     // $15 per 1M chars
     xai: 0.015,        // approximate
+    // Speech through gpt-realtime-2.1-mini (consecutive translator). The one entry here priced per MINUTE of
+    // generated sound: the audio itself $0.024, the text around it ≈$0.004 (measured in aidispatch, 2026-11-04).
+    'openai-realtime': 0.028,
   } as Record<string, number>,
   // ─── STT (per minute) ──────────────────────────────────────────────────
   stt: {
@@ -81,6 +85,11 @@ export function calculateLLMCost(model: string, tokensIn: number, tokensOut: num
 export function calculateTTSCost(provider: string, characters: number): number {
   const perK = TTS_PRICING[provider] ?? TTS_PRICING.elevenlabs;
   return (characters / 1000) * perK;
+}
+
+/** Speech of the consecutive translator: by the minute of generated sound, not by characters. */
+export function calculateSpeechCost(seconds: number): number {
+  return (seconds / 60) * (TTS_PRICING['openai-realtime'] ?? PRICING_DEFAULTS.tts['openai-realtime']);
 }
 
 export function calculateSTTCost(provider: string, durationMinutes: number): number {

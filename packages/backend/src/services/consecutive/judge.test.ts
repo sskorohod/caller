@@ -98,15 +98,16 @@ test('semanticEnd asks a strict schema without reasoning', async () => {
     [false, 0.9],
   );
   const kw = client.requests[0];
-  // gpt-4.1-mini doesn't reason: a "reasoning" param would be rejected, and an extra key is extra delay
+  // GPT-6 Luna reasons unless told not to, and a reasoned verdict comes after the pause it is asked about
   assert.deepStrictEqual(
     new Set(Object.keys(kw)),
-    new Set(['model', 'messages', 'response_format', 'max_tokens', 'temperature']),
+    new Set(['model', 'messages', 'response_format', 'max_completion_tokens', 'reasoning_effort', 'temperature']),
   );
   assert.strictEqual(kw.model, JUDGE_MODEL);
-  assert.strictEqual(JUDGE_MODEL, 'gpt-4.1-mini');
+  assert.strictEqual(JUDGE_MODEL, 'gpt-6-luna');   // gpt-4.1-mini is shut down on 2027-01-14
+  assert.strictEqual(kw.reasoning_effort, 'none');
   assert.strictEqual(kw.temperature, 0);
-  assert.strictEqual(kw.max_tokens, 40);
+  assert.strictEqual(kw.max_completion_tokens, 40);
   assert.deepStrictEqual(kw.messages.map((m: any) => m.role), ['system', 'user']);
   assert.strictEqual(kw.messages[1].content, 'I spoke with the customer and he told me that');
   assert.strictEqual(kw.response_format.type, 'json_schema');
@@ -133,11 +134,12 @@ test('intent sends the translation and what was said over it', async () => {
   const kw = client.requests[0];
   assert.deepStrictEqual(
     new Set(Object.keys(kw)),
-    new Set(['model', 'messages', 'response_format', 'max_tokens', 'temperature']),
+    new Set(['model', 'messages', 'response_format', 'max_completion_tokens', 'reasoning_effort', 'temperature']),
   );
   assert.strictEqual(kw.model, JUDGE_MODEL);
+  assert.strictEqual(kw.reasoning_effort, 'none');
   assert.strictEqual(kw.temperature, 0);
-  assert.strictEqual(kw.max_tokens, 40);
+  assert.strictEqual(kw.max_completion_tokens, 40);
   const user = kw.messages[1].content as string;
   assert.ok(user.includes(PLAYING) && user.includes("no, that's wrong"));
   const schema = kw.response_format.json_schema;

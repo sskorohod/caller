@@ -8,7 +8,7 @@ export const DEFAULT_TRANSLATE_MODEL = process.env.TRANSLATE_TEXT_MODEL || 'grok
 
 export interface TranslateTextOptions {
   apiKey: string;
-  /** Override the model (e.g. swap grok-3-mini → gpt-4o-mini). Defaults to DEFAULT_TRANSLATE_MODEL. */
+  /** Override the model (e.g. swap grok-3-mini → gpt-6-luna). Defaults to DEFAULT_TRANSLATE_MODEL. */
   model?: string;
   /** xAI is OpenAI-compatible; override only if pointing at a different base URL. */
   baseUrl?: string;
@@ -32,13 +32,16 @@ export async function translateText(
 ): Promise<string | null> {
   const base = opts.baseUrl || 'https://api.x.ai/v1';
   const toneClause = opts.tone && TONE_INSTRUCTIONS[opts.tone] ? ` ${TONE_INSTRUCTIONS[opts.tone]}` : '';
+  const model = opts.model || DEFAULT_TRANSLATE_MODEL;
   try {
     const res = await fetch(`${base}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${opts.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: opts.model || DEFAULT_TRANSLATE_MODEL,
+        model,
         temperature: 0.2,
+        // GPT-6 reasons unless told not to, and a reasoned chunk comes after the pause it was meant to fill
+        ...(model.startsWith('gpt-6') ? { reasoning_effort: 'none' } : {}),
         messages: [
           { role: 'system', content: `You are a translation machine. Translate the user's message into ${targetLangName}. Output ONLY the ${targetLangName} translation — no quotes, no commentary, nothing else.${toneClause}` },
           { role: 'user', content: text },

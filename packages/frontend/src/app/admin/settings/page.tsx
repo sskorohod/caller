@@ -402,7 +402,7 @@ function PricingCard() {
       {sectionHeader('Text-to-speech', '$ / 1K characters')}
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         {Object.entries(defaults.tts).map(([provider, def]) => (
-          <AdminFormField key={provider} label={provider}>{numberCell(`tts.${provider}`, def)}</AdminFormField>
+          <AdminFormField key={provider} label={provider === 'openai-realtime' ? 'openai-realtime ($ / minute)' : provider}>{numberCell(`tts.${provider}`, def)}</AdminFormField>
         ))}
       </div>
 

@@ -67,7 +67,7 @@ Respond in JSON format:
   const providerModelMap: Record<string, string> = {
     anthropic: 'claude-sonnet-4-6-20250827',
     xai: 'grok-3-mini-fast',
-    openai: 'gpt-4o-mini',
+    openai: 'gpt-6.1-terra',   // the processing model of aidispatch; gpt-4o-mini is shut down on 2027-01-14
   };
 
   // LLM provider fallback chain (resolved from the platform admin's credentials).

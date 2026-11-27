@@ -412,7 +412,7 @@ export function getActiveOrchestrator(callId: string): any {
 
 const CORRECTION_MODELS: Record<string, string> = {
   xai: 'grok-3-mini-fast',
-  openai: process.env.OPENAI_OAUTH_PROXY_URL ? 'gpt-5.4-mini' : 'gpt-4o-mini',
+  openai: process.env.OPENAI_OAUTH_PROXY_URL ? 'gpt-5.4-mini' : 'gpt-6-luna',   // gpt-4o-mini is shut down on 2027-01-14
   anthropic: 'claude-sonnet-4-5-20250514',
 };
 
@@ -422,7 +422,7 @@ async function correctOperatorSpeech(
   llm: import('../../services/llm.service.js').LLMProvider,
   providerName: string,
 ): Promise<void> {
-  const model = CORRECTION_MODELS[providerName] ?? 'gpt-4o-mini';
+  const model = CORRECTION_MODELS[providerName] ?? 'gpt-6-luna';
 
   const messages: import('../../services/llm.service.js').LLMMessage[] = [
     {

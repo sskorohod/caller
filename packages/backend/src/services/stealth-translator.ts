@@ -9,7 +9,9 @@ import * as callService from './call.service.js';
 import { calculateTelephonyCost } from '../config/pricing.js';
 import { LANG_NAMES } from '../config/languages.js';
 import { DeepgramSTT, OpenAISTT, type STTProvider, type TranscriptEvent } from './stt.service.js';
-import { XaiTTS, OpenAITTS, type TTSChunk } from './tts.service.js';
+import { XaiTTS, type TTSChunk } from './tts.service.js';
+import { resolveVoice } from './consecutive/engine.js';
+import { RealtimeSpeech } from './consecutive/speech.js';
 import { detectTranslationDirection } from '../lib/lang-direction.js';
 import { translateText } from './translate-text.js';
 import type { TranslatorCarryover } from '../models/types.js';
@@ -65,19 +67,22 @@ const STT_MODEL = process.env.STEALTH_STT_MODEL || 'nova-3';
 // 'multi' = Deepgram code-switching (transcribe both languages on one mixed stream).
 const STT_LANGUAGE = process.env.STEALTH_STT_LANGUAGE || 'multi';
 
-// Translation provider (swappable). Default OpenAI gpt-4o-mini.
+// Translation provider (swappable). Default OpenAI GPT-6 Luna, the model the consecutive translator
+// translates with: gpt-4o-mini is shut down by OpenAI on 2027-01-14.
 const TRANSLATE_PROVIDER = (process.env.STEALTH_TRANSLATE_PROVIDER || 'openai') as 'openai' | 'xai';
 const TRANSLATE_CRED = TRANSLATE_PROVIDER === 'openai' ? 'openai' : 'xai';
 const TRANSLATE_BASE_URL = TRANSLATE_PROVIDER === 'openai' ? 'https://api.openai.com/v1' : 'https://api.x.ai/v1';
 const TRANSLATE_MODEL = process.env.STEALTH_TRANSLATE_MODEL
-  || (TRANSLATE_PROVIDER === 'openai' ? 'gpt-4o-mini' : 'grok-3-mini');
+  || (TRANSLATE_PROVIDER === 'openai' ? 'gpt-6-luna' : 'grok-3-mini');
 
 // TTS provider for the voice pipeline (speak=true). Default xAI Grok TTS — it
-// outputs µ-law 8kHz natively (no conversion); OpenAI TTS outputs PCM 24kHz that
-// we downsample via pcmToMulaw.
+// outputs µ-law 8kHz natively (no conversion); OpenAI speech (consecutive/speech.ts,
+// gpt-realtime-2.1-mini over one socket per call) outputs PCM 24kHz that we
+// downsample via pcmToMulaw.
 const TTS_PROVIDER = (process.env.VOICE_TTS_PROVIDER || 'xai') as 'xai' | 'openai';
 const TTS_CRED = TTS_PROVIDER === 'openai' ? 'openai' : 'xai';
 const TTS_VOICE = process.env.VOICE_TTS_VOICE || (TTS_PROVIDER === 'openai' ? 'alloy' : 'eve');
+const SPEECH_TIMEOUT_MS = 15_000;   // per phrase, as in the consecutive engine: a phrase that never ends must not hold the turn
 
 // Diagnostic: dump the exact Socket.IO payloads of every finished turn. Used to
 // capture a reference recording of the live pipeline, which the LiveKit bridge
@@ -133,6 +138,7 @@ export class StealthTranslator extends EventEmitter {
   private stt: STTProvider | null = null;
   private translateApiKey = '';
   private ttsApiKey = '';
+  private speech: RealtimeSpeech | null = null;   // VOICE_TTS_PROVIDER=openai: one speech connection for the call
   // Echo suppression: while we're playing TTS into the line, the phone mic picks
   // it up — drop incoming audio so Deepgram doesn't transcribe our own voice.
   private playing = false;
@@ -264,6 +270,11 @@ export class StealthTranslator extends EventEmitter {
     if (this.speak) {
       const ttsCreds = await resolveCredentialsWithGlobalFallback<{ api_key: string }>(this.workspaceId, TTS_CRED);
       this.ttsApiKey = ttsCreds.api_key;
+      if (TTS_PROVIDER === 'openai') {
+        // Opened now, while the greeting delay runs: a new connection is 0.8 s of silence before the first phrase.
+        this.speech = new RealtimeSpeech({ apiKey: this.ttsApiKey, voice: resolveVoice(this.ttsVoiceId) });
+        void this.speech.warmUp();
+      }
     }
 
     // Prewarm the translation inference path so the FIRST turn skips the cold
@@ -573,7 +584,7 @@ export class StealthTranslator extends EventEmitter {
       try {
         if (TTS_PROVIDER === 'openai') {
           // OpenAI returns PCM — await full synthesis then convert in one shot.
-          const pcm = await new OpenAITTS(this.ttsApiKey, this.ttsVoiceId).synthesize(translated);
+          const pcm = await this.openaiSpeech(translated, signal);
           if (!signal.aborted) {
             const { pcmToMulaw } = await import('../routes/webhooks/media-stream.js');
             const buf = pcmToMulaw(pcm);
@@ -770,7 +781,7 @@ export class StealthTranslator extends EventEmitter {
         await streaming.ttsComplete;
       } else if (TTS_PROVIDER === 'openai') {
         // OpenAI returns PCM in one shot — synthesize then convert.
-        const pcm = await new OpenAITTS(this.ttsApiKey, this.ttsVoiceId).synthesize(text);
+        const pcm = await this.openaiSpeech(text);
         const { pcmToMulaw } = await import('../routes/webhooks/media-stream.js');
         const mulaw = pcmToMulaw(pcm);
         if (this.saved || mulaw.length === 0 || this.twilioSocket.readyState !== 1) {
@@ -805,6 +816,19 @@ export class StealthTranslator extends EventEmitter {
       this.currentSpokenNorm = '';
       log.warn({ err, callId: this.callId }, 'TTS playback failed');
     }
+  }
+
+  /** The whole phrase as 24 kHz PCM16 through the call's speech connection, in the voice chosen right now. */
+  private async openaiSpeech(text: string, signal?: AbortSignal): Promise<Buffer> {
+    if (!this.speech) throw new Error('speech is not started');
+    const timeout = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
+    const parts: Buffer[] = [];
+    const sound = this.speech.stream(text, {
+      voice: resolveVoice(this.ttsVoiceId), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    for await (const chunk of sound) parts.push(chunk);
+    const pcm = Buffer.concat(parts);
+    return pcm.subarray(0, pcm.length - (pcm.length % 2));   // whole samples only
   }
 
   /** Send a µ-law buffer to Twilio in 640-byte (80ms) media frames. */
@@ -965,6 +989,7 @@ export class StealthTranslator extends EventEmitter {
     if (this.greetingTimer) { clearTimeout(this.greetingTimer); this.greetingTimer = undefined; }
     this.playing = false;
     try { this.stt?.close(); } catch { /* ignore */ }
+    this.closeSpeech();
     const c = this.legCosts();
     const inherited = this.carryover?.costs;
     return {
@@ -984,6 +1009,12 @@ export class StealthTranslator extends EventEmitter {
    */
   reattach(): void {
     this.saved = false;
+  }
+
+  private closeSpeech(): void {
+    const speech = this.speech;
+    this.speech = null;
+    speech?.aclose().catch(() => {});
   }
 
   /** What this leg alone costs: its rates are per minute, so only its OWN minutes may be counted. */
@@ -1006,6 +1037,7 @@ export class StealthTranslator extends EventEmitter {
     if (this.greetingTimer) { clearTimeout(this.greetingTimer); this.greetingTimer = undefined; }
     this.playing = false;
     try { this.stt?.close(); } catch { /* ignore */ }
+    this.closeSpeech();
 
     const durationSecs = Math.floor((Date.now() - this.startTime) / 1000);
     const durationMins = durationSecs / 60;
